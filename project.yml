@@ -7,7 +7,7 @@ options:
 packages:
   YouTubeKit:
     url: https://github.com/alexeichhorn/YouTubeKit
-    from: 0.4.10
+    from: 0.4.11
 
 targets:
   RelesMusic:
