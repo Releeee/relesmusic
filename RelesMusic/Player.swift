@@ -251,7 +251,7 @@ final class Player: ObservableObject {
                 watchForFailure(item, track: track, retried: fresh)
                 player.replaceCurrentItem(with: item)
                 if position > 0 {
-                    player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+                    player.seek(to: CMTime(seconds: position, preferredTimescale: 600)) { _ in }
                     currentTime = position
                 }
                 player.play()
