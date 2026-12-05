@@ -35,6 +35,8 @@ final class Player: ObservableObject {
     private var failuresInARow = 0
     private var realDuration: Double?   // la duración de verdad; la que calcula AVPlayer a veces sale inflada
     private var endHandled = false
+    private var wasPlayingBeforeInterruption = false
+    private var stallCheck: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     private static let cacheKey = "urlCache"
@@ -48,7 +50,11 @@ final class Player: ObservableObject {
 
         playbackObservation = player.observe(\.timeControlStatus) { [weak self] player, _ in
             guard player.timeControlStatus == .playing else { return }
-            Task { @MainActor in self?.markStartedPlaying() }
+            Task { @MainActor in
+                self?.markStartedPlaying()
+                // Ya está sonando: si se corta la cobertura, que espere y siga sola en vez de pararse
+                self?.player.automaticallyWaitsToMinimizeStalling = true
+            }
         }
 
         timeObserver = player.addPeriodicTimeObserver(
@@ -61,6 +67,29 @@ final class Player: ObservableObject {
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.trackEnded() }
+        }
+
+        // Se queda sin datos a mitad de canción (túnel, mala cobertura…)
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled, object: nil, queue: .main
+        ) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            Task { @MainActor in self?.handleStall(item) }
+        }
+        NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main
+        ) { [weak self] note in
+            let item = note.object as? AVPlayerItem
+            Task { @MainActor in self?.handleBrokenItem(item) }
+        }
+
+        // Al desconectar CarPlay, Bluetooth o cascos, iOS pausa: que la app lo sepa
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            guard AVAudioSession.RouteChangeReason(rawValue: raw) == .oldDeviceUnavailable else { return }
+            Task { @MainActor in self?.pause() }
         }
 
         NotificationCenter.default.addObserver(
@@ -141,6 +170,8 @@ final class Player: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        wasPlayingBeforeInterruption = false
+        stallCheck?.cancel()
         updateNowPlaying()
     }
 
@@ -184,11 +215,13 @@ final class Player: ObservableObject {
 
     // MARK: Carga
 
-    private func load(fresh: Bool = false) {
+    private func load(fresh: Bool = false, at position: Double = 0) {
         guard let track = current else { return }
         if fresh { urlCache[track.id] = nil }
         loadTask?.cancel()
+        stallCheck?.cancel()
         player.pause()
+        player.automaticallyWaitsToMinimizeStalling = false // para que arranque rápido
         player.replaceCurrentItem(with: nil)
         isLoading = true
         currentTime = 0
@@ -217,6 +250,10 @@ final class Player: ObservableObject {
                 if let realDuration { duration = realDuration }
                 watchForFailure(item, track: track, retried: fresh)
                 player.replaceCurrentItem(with: item)
+                if position > 0 {
+                    player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+                    currentTime = position
+                }
                 player.play()
                 isPlaying = true
                 isLoading = false
@@ -226,15 +263,24 @@ final class Player: ObservableObject {
                 endBackgroundWork()
             } catch {
                 guard !Task.isCancelled, current?.id == track.id else { return }
-                endBackgroundWork()
-                isLoading = false
-                errorMessage = "No se pudo reproducir «\(track.title)»"
                 failuresInARow += 1
-                if failuresInARow < 5, index + 1 < queue.count {
+                guard failuresInARow < 8 else {
+                    endBackgroundWork()
+                    isLoading = false
+                    isPlaying = false
+                    errorMessage = "No se pudo reproducir «\(track.title)»"
+                    updateNowPlaying()
+                    return
+                }
+                // Suele ser falta de cobertura un momento: espera y lo vuelve a intentar con la misma;
+                // si vuelve a fallar, salta a la siguiente
+                errorMessage = "Sin conexión, reintentando…"
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled, current?.id == track.id else { return }
+                if failuresInARow.isMultiple(of: 2), index + 1 < queue.count {
                     next()
                 } else {
-                    isPlaying = false
-                    updateNowPlaying()
+                    load(fresh: true, at: position)
                 }
             }
         }
@@ -292,16 +338,44 @@ final class Player: ObservableObject {
         statusObservation = item.observe(\.status) { [weak self] item, _ in
             guard item.status == .failed else { return }
             Task { @MainActor in
-                guard let self, self.current?.id == track.id else { return }
-                if retried {
-                    self.isPlaying = false
+                guard let self, self.current?.id == track.id, !self.isLoading else { return }
+                if retried, self.index + 1 < self.queue.count {
+                    // Ya se reintentó: en vez de quedarse parada, pasa a la siguiente
                     self.errorMessage = "No se pudo reproducir «\(track.title)»"
-                    self.updateNowPlaying()
+                    self.next()
                 } else {
-                    self.load(fresh: true)
+                    self.load(fresh: true, at: self.currentTime)
                 }
             }
         }
+    }
+
+    /// Se ha quedado sin datos: que siga intentando sonar, y si en 20 s no se recupera, recarga en el mismo punto.
+    private func handleStall(_ item: AVPlayerItem?) {
+        // Solo si ya había empezado a sonar: los tirones del arranque no cuentan
+        guard let item, item === player.currentItem, isPlaying, loadStarted == nil else { return }
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.play()
+        stallCheck?.cancel()
+        beginBackgroundWork()
+        stallCheck = Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, item === player.currentItem, isPlaying else {
+                endBackgroundWork()
+                return
+            }
+            if player.timeControlStatus != .playing {
+                load(fresh: true, at: currentTime)
+            } else {
+                endBackgroundWork()
+            }
+        }
+    }
+
+    /// La descarga se ha roto a mitad de canción: recarga desde donde iba.
+    private func handleBrokenItem(_ item: AVPlayerItem?) {
+        guard let item, item === player.currentItem, isPlaying, !isLoading else { return }
+        load(fresh: true, at: currentTime)
     }
 
     private func loadCache() {
@@ -366,10 +440,13 @@ final class Player: ObservableObject {
     private func handleInterruption(_ type: AVAudioSession.InterruptionType, shouldResume: Bool) {
         switch type {
         case .began:
+            // Llamada, Siri, aviso del navegador… se recuerda si estaba sonando
+            if isPlaying { wasPlayingBeforeInterruption = true }
             isPlaying = false
             updateNowPlaying()
         case .ended:
-            if shouldResume { resume() }
+            if wasPlayingBeforeInterruption { resume() }
+            wasPlayingBeforeInterruption = false
         @unknown default:
             break
         }

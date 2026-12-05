@@ -67,10 +67,14 @@ enum YouTubeService {
         let audio = streams.filterAudioOnly().filter { $0.isNativelyPlayable }
         if let stream = audio.filter({ $0.fileExtension == .m4a }).highestAudioBitrateStream()
             ?? audio.highestAudioBitrateStream() {
+            // En vídeos con anuncio, YouTube no deja usar el enlace hasta pasados unos segundos;
+            // si se pide antes, el enlace queda bloqueado (error 403) y la canción no carga
+            try? await stream.waitUntilAvailable()
             return stream.url
         }
         // Último recurso: vídeo+audio (más datos, pero suena igual)
         if let stream = streams.filterVideoAndAudio().filter({ $0.isNativelyPlayable }).first {
+            try? await stream.waitUntilAvailable()
             return stream.url
         }
         throw YouTubeError.noPlayableStream
